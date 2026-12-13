@@ -1,0 +1,44 @@
+name: guard
+on:
+  pull_request_target:
+    types: [opened, reopened, synchronize, edited, labeled, unlabeled, ready_for_review]
+permissions:
+  contents: read
+  pull-requests: read
+  issues: read
+concurrency:
+  group: guard-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+jobs:
+  guard:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Require JP approval of the exact head, then JP label
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR: ${{ github.event.pull_request.number }}
+          EVENT_HEAD: ${{ github.event.pull_request.head.sha }}
+          JP_ID: "247386338"
+          LABEL: governance-approved
+        run: |
+          set -euo pipefail
+          gh api "repos/$REPO/pulls/$PR" > pr.json
+          head=$(jq -r '.head.sha' pr.json)
+          [ "$(jq -r '.base.ref' pr.json)" = "main" ] || { echo "FAIL base"; exit 1; }
+          [ "$head" = "$EVENT_HEAD" ] || { echo "FAIL head moved"; exit 1; }
+          jq -e --arg l "$LABEL" '[.labels[].name] | index($l) != null' pr.json > /dev/null \
+            || { echo "FAIL label missing"; exit 1; }
+          gh api --paginate "repos/$REPO/pulls/$PR/reviews" | jq -s 'add // []' > reviews.json
+          jq --argjson jp "$JP_ID" '[.[] | select(.user.id == $jp and .state != "COMMENTED" and .state != "PENDING")] | sort_by(.submitted_at) | last' reviews.json > review.json
+          [ "$(jq -r '.state' review.json)" = "APPROVED" ] || { echo "FAIL not approved"; exit 1; }
+          [ "$(jq -r '.commit_id' review.json)" = "$head" ] || { echo "FAIL approval is for another commit"; exit 1; }
+          approved_at=$(jq -r '.submitted_at' review.json)
+          gh api --paginate "repos/$REPO/issues/$PR/events" | jq -s 'add // []' > events.json
+          jq --arg l "$LABEL" '[.[] | select((.event == "labeled" or .event == "unlabeled") and .label.name == $l)] | sort_by(.created_at) | last' events.json > label.json
+          [ "$(jq -r '.event' label.json)" = "labeled" ] || { echo "FAIL label removed"; exit 1; }
+          [ "$(jq -r '.actor.id' label.json)" = "$JP_ID" ] || { echo "FAIL label not by JP"; exit 1; }
+          later=$(jq -n --arg a "$(jq -r '.created_at' label.json)" --arg b "$approved_at" '($a|fromdateiso8601) > ($b|fromdateiso8601)')
+          [ "$later" = "true" ] || { echo "FAIL label not after approval"; exit 1; }
+          echo "PASS"
